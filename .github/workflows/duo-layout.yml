@@ -1,4 +1,4 @@
-name: Temporary Duo layout comparison
+name: Temporary Duo layout comparison (retest)
 on:
   push:
     branches: [dot/duo-layout-check-20261204]
@@ -12,10 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: main
-            sha: 813019e67ac6e1e1c78de6171a71b7540ddc4aca
           - label: pr5
-            sha: 1d8484d48d7326141c05ebd21edd319fc0ad8c47
+            sha: 336492f8fb3fba2f9438e0fdd385137f7dd1c677
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       REVISION: ${{ matrix.sha }}
