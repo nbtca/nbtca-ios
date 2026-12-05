@@ -1,4 +1,4 @@
-name: Temporary Duo layout comparison (retest)
+name: Temporary Duo article layout test
 on:
   push:
     branches: [dot/duo-layout-check-20261204]
@@ -90,8 +90,22 @@ jobs:
                   except RuntimeError: time.sleep(2)
               else:
                   snap('setup-inconclusive',displays); raise RuntimeError('Technology category not selectable')
-              time.sleep(3); snap('01-open-before',displays)
-              for tag,angle in [('02-closed',0),('03-reopened',180),('04-closed-again',0),('05-reopened-again',180)]: snap(tag,pose(angle))
+              time.sleep(3)
+              displays=pose(0)
+              snap('01-folded-list',displays)
+              select(next(d for d in displays if d['id']==1))
+              mobile('tap',[{'x':150,'y':305}])
+              time.sleep(12)
+              snap('02-folded-article',displays)
+              displays=pose(180)
+              snap('03-open-article',displays)
+              displays=pose(0)
+              snap('04-refolded-article',displays)
+              select(next(d for d in displays if d['id']==1))
+              mobile('swipe',[{'direction':'up'}]); time.sleep(2)
+              snap('05-folded-article-scrolled',displays)
+              displays=pose(180)
+              snap('06-open-article-scrolled',displays)
           finally:
               req(root,method='DELETE')
           PY
