@@ -7,7 +7,7 @@ permissions:
 jobs:
   duo:
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -46,21 +46,29 @@ jobs:
         run: |
           set -o pipefail
           cd "$RUNNER_TEMP/duo"
-          npm install -g appium@3
+          npm install -g appium@3.9.1
           appium driver install xcuitest@12.17.0
-          appium --address 127.0.0.1 --port 4723 > appium.log 2>&1 &
+          appium --address 127.0.0.1 --port 4723 --keep-alive-timeout 1500 > appium.log 2>&1 &
           for n in {1..30}; do curl -fsS http://127.0.0.1:4723/status && break; sleep 1; done
           python3 - <<'PY' 2>&1 | tee run.txt
-          import base64,json,os,time,urllib.request,urllib.error
+          import base64,http.client,json,os,time,urllib.request,urllib.error
+          import xml.etree.ElementTree as ET
           from pathlib import Path
           def req(path,data=None,method=None):
               raw=json.dumps(data).encode() if data is not None else None
               r=urllib.request.Request('http://127.0.0.1:4723'+path,raw,{'Content-Type':'application/json'},method=method)
               try:
-                  with urllib.request.urlopen(r,timeout=1100) as resp: return json.load(resp)['value']
+                  with urllib.request.urlopen(r,timeout=1400) as resp: return json.load(resp)['value']
               except urllib.error.HTTPError as e: raise RuntimeError(e.read().decode()) from e
-          cap={'platformName':'iOS','appium:automationName':'XCUITest','appium:udid':os.environ['UDID'],'appium:app':os.environ['SIM_APP'],'appium:language':'zh-Hans','appium:locale':'zh_CN','appium:wdaLaunchTimeout':900000,'appium:newCommandTimeout':240,'appium:showXcodeLog':True}
-          root='/session/'+req('/session',{'capabilities':{'alwaysMatch':cap}})['sessionId']
+          cap={'platformName':'iOS','appium:automationName':'XCUITest','appium:udid':os.environ['UDID'],'appium:app':os.environ['SIM_APP'],'appium:language':'zh-Hans','appium:locale':'zh_CN','appium:wdaLaunchTimeout':1100000,'appium:newCommandTimeout':240,'appium:showXcodeLog':True}
+          for attempt in range(2):
+              try:
+                  root='/session/'+req('/session',{'capabilities':{'alwaysMatch':cap}})['sessionId']
+                  break
+              except (http.client.RemoteDisconnected,urllib.error.URLError) as exc:
+                  print('Appium session interrupted:',repr(exc),flush=True)
+                  if attempt: raise
+                  time.sleep(10)
           def mobile(cmd,args=()): return req(root+'/execute/sync',{'script':'mobile: '+cmd,'args':list(args)})
           def pose(angle):
               mobile('setSimulatedHingeAngle',[{'angle':angle}]); time.sleep(4)
@@ -94,8 +102,18 @@ jobs:
               displays=pose(0)
               snap('01-folded-list',displays)
               select(next(d for d in displays if d['id']==1))
-              mobile('tap',[{'x':150,'y':305}])
-              time.sleep(12)
+              title='Go 结构体精要 2'
+              xml=ET.fromstring(req(root+'/source'))
+              cards=[]
+              for node in xml.iter():
+                  if title not in (node.get('label') or node.get('name') or ''): continue
+                  x,y,w,h=(float(node.get(key,'0')) for key in ('x','y','width','height'))
+                  if w>8 and h>8 and 0<x+w/2<445 and 200<y+h/2<385:
+                      cards.append((w*h,x+w/2,y+h/2))
+              _,x,y=min(cards) if cards else (0,150,305)
+              print('Article tap:',title,x,y,flush=True)
+              mobile('tap',[{'x':x,'y':y}])
+              time.sleep(15)
               snap('02-folded-article',displays)
               displays=pose(180)
               snap('03-open-article',displays)
