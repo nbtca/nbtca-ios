@@ -111,11 +111,49 @@ struct ServiceIncident: Identifiable {
     }
 }
 
+struct RepairContact {
+    enum Channel: String { case phone, qq }
+    let channel: Channel
+    let value: String
+
+    static func fields(phone: String, qq: String, preference: Channel) -> JSONObject? {
+        let phone = phone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let qq = qq.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !(preference == .phone ? phone : qq).isEmpty else { return nil }
+        // PATCH requires the phone key. An empty value preserves an undisclosed number.
+        return ["phone": phone, "qq": qq, "contactPreference": preference.rawValue]
+    }
+
+    init?(_ json: JSONObject) {
+        guard let channel = Channel(rawValue: json.string("channel")) else { return nil }
+        self.channel = channel
+        value = json.string("value").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 struct RepairTicket: Identifiable {
-    let id, model, problem, status, clientID, phone, qq, size, memberID, memberName, closedByName: String
+    let id, model, problem, status, size, memberName, closedByName: String
+    let isOwner, isAssignee: Bool
+    let availableActions: Set<String>
+    var contact: RepairContact?
+    var contactUnavailable = false
+    var canViewContact: Bool { (isOwner || isAssignee) && availableActions.contains("viewContact") }
     let created, modified: Date?
     let photos: [String]
     let logs: [TicketLog]
+    // A locally selected role can narrow the actions returned by Saturday.
+    func permittedActions(role: String) -> Set<String> {
+        var allowed = Set<String>()
+        if role == "member" || role == "admin" {
+            allowed.insert("accept")
+            if isAssignee { allowed.formUnion(["commit", "drop", "alterCommit"]) }
+            if role == "admin" { allowed.formUnion(["close", "reject"]) }
+        } else if role == "client" && isOwner {
+            allowed.insert("cancel")
+            if !contactUnavailable { allowed.insert("update") }
+        }
+        return availableActions.intersection(allowed)
+    }
     var title: String { problem.split(separator: "\n").first.map(String.init) ?? model }
     var isOpen: Bool { ["open", "pending"].contains(status) }
     var isAccepted: Bool { ["accepted", "repairing"].contains(status) }
@@ -142,16 +180,18 @@ struct RepairTicket: Identifiable {
         default: "处理中"
         }
     }
-    init(_ json: JSONObject) {
-        id = json.string("eventId", default: json.string("id")); model = json.string("model", default: "设备")
+    init(_ json: JSONObject, summary: RepairTicket? = nil) {
+        id = json.string("eventId", default: json.string("number", default: json.string("id"))); model = json.string("model", default: "设备")
         problem = json.string("problem", default: json.string("description")); status = json.string("status", default: "open").lowercased()
-        clientID = json.string("clientId", default: json.string("client_id"))
-        phone = json.string("phone", default: json.string("contact")); qq = json.string("qq"); size = json.string("size")
-        let member = json["member"] as? JSONObject ?? [:]
-        memberID = member.string("memberId", default: json.string("memberId"))
-        memberName = member.string("alias", default: member.string("name", default: json.string("memberName")))
-        let closed = json["closedBy"] as? JSONObject ?? [:]
-        closedByName = closed.string("alias", default: closed.string("name"))
+        size = json.string("size")
+        // Private detail has photos and full logs. Only a viewer-specific summary grants actions.
+        isOwner = summary?.isOwner ?? (json["isOwner"] as? Bool ?? false)
+        isAssignee = summary?.isAssignee ?? (json["isAssignee"] as? Bool ?? false)
+        availableActions = summary?.availableActions ?? Set(json.strings("availableActions"))
+        let assignee = json["assignee"] as? JSONObject
+        let alias = assignee?.string("alias").trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        memberName = summary?.memberName ?? (alias.isEmpty && assignee != nil ? "未设置昵称" : alias)
+        closedByName = (json["closedBy"] as? JSONObject)?.string("alias") ?? ""
         created = AppDate.parse(json.string("gmtCreate", default: json.string("created_at")))
         modified = AppDate.parse(json.string("gmtModified", default: json.string("updated_at"))) ?? created
         photos = (json["photos"] as? [Any] ?? []).compactMap { value in
@@ -162,8 +202,7 @@ struct RepairTicket: Identifiable {
     }
 }
 struct TicketLog: Identifiable {
-    var id: String { action + detail + (date?.description ?? "") + operatorID }
-    let action, detail, operatorID: String
+    let id, action, detail: String
     let date: Date?
     var title: String {
         switch action {
@@ -174,18 +213,20 @@ struct TicketLog: Identifiable {
         case "drop": "技术员已放弃工单"
         case "reject": "报告已退回"
         case "cancel": "工单已取消"
-        case "alter": "工单已更新"
+        case "alterCommit": "维修报告已修改"
+        case "update", "alter": "工单已更新"
         default: action
         }
     }
     init(_ json: JSONObject) {
-        action = json.string("action"); detail = json.string("description"); operatorID = json.string("memberId")
+        id = json.string("logId"); action = json.string("action"); detail = json.string("description")
         date = AppDate.parse(json.string("gmtCreate"))
     }
 }
 
 struct UserProfile: Codable {
-    let sub, name, email, avatar, memberID: String
+    let sub, name, email, avatar: String
+    let userID: String?
     let roles: [String]
     var isAdmin: Bool { hasRole(["repair admin", "repair-admin", "repair administrator", "dev admin", "dev-admin", "devadmin", "developer admin", "admin"]) }
     var isStaff: Bool { isAdmin || hasRole(["repair member", "repair-member", "repair staff", "technician", "member"]) }
@@ -193,11 +234,11 @@ struct UserProfile: Codable {
         roles.contains { candidates.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
     }
     init(info: JSONObject, member: JSONObject) throws {
-        sub = info.string("sub", default: member.string("memberId"))
+        sub = info.string("sub")
         guard !sub.isEmpty else { throw APIError(message: "身份服务未返回用户标识") }
-        name = info.string("name", default: info.string("username", default: member.string("alias", default: sub)))
+        name = info.string("name", default: info.string("username", default: member.string("alias", default: "用户")))
         email = info.string("email"); avatar = info.string("picture", default: member.string("avatar"))
-        memberID = member.string("memberId")
+        userID = member["userId"] as? String
         var roles = info.strings("roles")
         switch member.string("role").lowercased() {
         case "admin": roles += ["Repair Admin", "Repair Member"]

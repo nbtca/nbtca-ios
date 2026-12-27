@@ -124,24 +124,36 @@ struct TicketFormView: View {
     @State private var problem = ""
     @State private var phone = ""
     @State private var qq = ""
+    @State private var preference: RepairContact.Channel
     @State private var error: String?
     @State private var busy = false
     @State private var submitted = false
     private var draftKey: String { "ticket." + (ticket?.id ?? "new") }
     private var draftFields: Binding<FormDraft> {
-        Binding(get: { FormDraft(fields: ["model": model, "problem": problem, "phone": phone, "qq": qq]) }, set: {
+        Binding(get: { FormDraft(fields: ["model": model, "problem": problem, "phone": phone, "qq": qq, "contactPreference": preference.rawValue]) }, set: {
             model = $0.fields["model"] ?? ""; problem = $0.fields["problem"] ?? ""
             phone = $0.fields["phone"] ?? ""; qq = $0.fields["qq"] ?? ""
+            preference = RepairContact.Channel(rawValue: $0.fields["contactPreference"] ?? "") ?? preference
         })
     }
     init(ticket: RepairTicket? = nil, onSaved: @escaping (RepairTicket) -> Void) {
         self.ticket = ticket; self.onSaved = onSaved
         _model = State(initialValue: ticket?.model ?? "")
         _problem = State(initialValue: ticket?.problem ?? "")
-        _phone = State(initialValue: ticket?.phone ?? "")
-        _qq = State(initialValue: ticket?.qq ?? "")
+        let contact = ticket?.contact
+        _preference = State(initialValue: contact?.channel ?? .phone)
+        _phone = State(initialValue: contact?.channel == .phone ? contact?.value ?? "" : "")
+        _qq = State(initialValue: contact?.channel == .qq ? contact?.value ?? "" : "")
     }
-    private var valid: Bool { !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !problem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !phone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var requestBody: JSONObject? {
+        let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let problem = problem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty, !problem.isEmpty,
+              var fields = RepairContact.fields(phone: phone, qq: qq, preference: preference) else { return nil }
+        fields["model"] = model
+        fields["problem"] = problem
+        return fields
+    }
     var body: some View {
         NavigationStack {
             Form {
@@ -150,14 +162,21 @@ struct TicketFormView: View {
                     TextField("请描述故障现象、出现时间和已尝试的操作", text: $problem, axis: .vertical).lineLimit(5...12)
                 }
                 Section("联系方式") {
-                    TextField("联系电话（必填）", text: $phone).keyboardType(.phonePad)
-                    TextField("QQ（选填）", text: $qq).keyboardType(.numberPad)
+                    Picker("首选联系方式", selection: $preference) {
+                        Text("电话").tag(RepairContact.Channel.phone)
+                        Text("QQ").tag(RepairContact.Channel.qq)
+                    }
+                    TextField(preference == .phone ? "联系电话（必填）" : "联系电话（选填）", text: $phone).keyboardType(.phonePad)
+                    TextField(preference == .qq ? "QQ（必填）" : "QQ（选填）", text: $qq).keyboardType(.numberPad)
+                    if ticket != nil {
+                        Text("仅显示原首选联系方式，留空的其他号码将保留原值。").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 if let error { Section { Text(error).font(.subheadline).foregroundStyle(.red) } }
                 Section {
                     Button { Task { await save() } } label: {
                         HStack { Spacer(); if busy { ProgressView() }; Text(ticket == nil ? "提交维修预约" : "保存修改"); Spacer() }
-                    }.disabled(!valid || busy)
+                    }.disabled(requestBody == nil || busy)
                 }
             }.readableContent(maxWidth: 720).navigationTitle(ticket == nil ? "预约维修" : "编辑工单").navigationBarTitleDisplayMode(.inline)
                 .modifier(DraftProtection(fields: draftFields, submitted: $submitted,
@@ -165,10 +184,9 @@ struct TicketFormView: View {
         }.presentationSizing(.form)
     }
     private func save() async {
-        guard valid, !busy else { return }
+        guard let body = requestBody, !busy else { return }
         guard let account = AuthStore.shared.user?.sub else { return }
         busy = true; error = nil; defer { busy = false }
-        let body: JSONObject = ["model": model.trimmingCharacters(in: .whitespacesAndNewlines), "problem": problem.trimmingCharacters(in: .whitespacesAndNewlines), "phone": phone.trimmingCharacters(in: .whitespacesAndNewlines), "qq": qq.trimmingCharacters(in: .whitespacesAndNewlines), "contactPreference": "phone"]
         do {
             let saved: RepairTicket
             if let ticket { saved = try await APIClient.shared.update(ticket.id, body: body) }

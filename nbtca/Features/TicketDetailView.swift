@@ -13,13 +13,12 @@ struct TicketDetailView: View {
     @State private var showReport = false
     @State private var alteringReport = false
     @State private var confirmation: TicketOperation?
-    @State private var privateDetailLoaded = false
+    @State private var revision = UUID()
+    @State private var ready = false
     @Environment(\.dismiss) private var dismiss
-    private var isOwner: Bool { auth.user?.sub == ticket.clientID && !ticket.clientID.isEmpty }
-    private var assignedToMe: Bool { !ticket.memberID.isEmpty && auth.user?.memberID == ticket.memberID }
-    private var canWork: Bool { auth.isStaff && (assignedToMe || auth.isAdmin) }
-    private var canEdit: Bool { auth.isLoggedIn && privateDetailLoaded && !auth.isStaff && ticket.isOpen }
-    private var canViewContact: Bool { privateDetailLoaded && (!auth.isStaff || isOwner || auth.isAdmin || assignedToMe) }
+    private var permitted: Set<String> {
+        ready && auth.isLoggedIn ? ticket.permittedActions(role: auth.role) : []
+    }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -37,12 +36,13 @@ struct TicketDetailView: View {
                     if let created = ticket.created { detailRow("提交时间", value: AppDate.display(created)) }
                     if let modified = ticket.modified { detailRow("更新时间", value: AppDate.display(modified)) }
                 }
-                if canViewContact {
+                if ready, let contact = ticket.contact {
                     Card {
                         Label("联系方式", systemImage: "person.text.rectangle").font(.headline)
-                        detailRow("联系电话", value: ticket.phone.isEmpty ? "未提供" : ticket.phone)
-                        detailRow("QQ", value: ticket.qq.isEmpty ? "未提供" : ticket.qq)
+                        detailRow(contact.channel == .qq ? "QQ" : "联系电话", value: contact.value.isEmpty ? "未提供" : contact.value)
                     }
+                } else if ready && ticket.contactUnavailable {
+                    NoticeView(message: "暂时无法获取联系方式，请下拉刷新。")
                 }
                 if !ticket.photos.isEmpty {
                     SectionHeading(title: "现场照片", detail: "\(ticket.photos.count) 张")
@@ -82,7 +82,7 @@ struct TicketDetailView: View {
         }.background(Color.canvas).navigationTitle("工单 #\(ticket.id)").navigationBarTitleDisplayMode(.inline)
             .disabled(busy)
             .overlay { if busy { ProgressView("正在处理…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20)) } }
-            .task { await refresh() }
+            .task(id: revision) { await refresh() }
             .onChange(of: auth.user?.sub) { _, _ in dismiss() }
             .onChange(of: auth.role) { _, _ in dismiss() }
             .refreshable { await refresh() }
@@ -95,25 +95,31 @@ struct TicketDetailView: View {
             }
     }
     @ViewBuilder private var actions: some View {
-        if canEdit || (auth.isStaff && ticket.isOpen) || (canWork && (ticket.isAccepted || ticket.isCommitted)) || (auth.isAdmin && ticket.isCommitted) {
+        if !permitted.isEmpty {
             Card {
                 Text(auth.isStaff ? "工单操作" : "预约管理").font(.headline)
-                if canEdit {
+                if permitted.contains("update") {
                     Button { showEdit = true } label: { Label("编辑预约信息", systemImage: "square.and.pencil") }.buttonStyle(.bordered)
+                }
+                if permitted.contains("cancel") {
                     Button("取消维修预约", role: .destructive) { confirmation = .cancel }.buttonStyle(.bordered)
                 }
-                if auth.isStaff && ticket.isOpen {
+                if permitted.contains("accept") {
                     Button { confirmation = .accept } label: { Label("接取此工单", systemImage: "hand.raised.fingers.spread.fill") }.buttonStyle(.borderedProminent)
                 }
-                if canWork && ticket.isAccepted {
+                if permitted.contains("commit") {
                     Button { alteringReport = false; showReport = true } label: { Label("提交维修报告", systemImage: "doc.badge.plus") }.buttonStyle(.borderedProminent)
+                }
+                if permitted.contains("drop") {
                     Button("放弃此工单", role: .destructive) { confirmation = .drop }.buttonStyle(.bordered)
                 }
-                if canWork && ticket.isCommitted {
+                if permitted.contains("alterCommit") {
                     Button("修改维修报告") { alteringReport = true; showReport = true }.buttonStyle(.bordered)
                 }
-                if auth.isAdmin && ticket.isCommitted {
+                if permitted.contains("close") {
                     Button("审核通过并结单") { confirmation = .close }.buttonStyle(.borderedProminent)
+                }
+                if permitted.contains("reject") {
                     Button("退回继续检修", role: .destructive) { confirmation = .reject }.buttonStyle(.bordered)
                 }
             }.frame(maxWidth: .infinity)
@@ -127,19 +133,29 @@ struct TicketDetailView: View {
         }.font(.subheadline)
     }
     private func refresh() async {
-        loading = true; defer { loading = false }
-        do { ticket = try await APIClient.shared.detail(ticket.id); privateDetailLoaded = true; error = nil }
-        catch is CancellationError { }
-        catch { self.error = error.localizedDescription }
+        guard !loading else { return }
+        let current = revision
+        ready = false; loading = true; error = nil
+        ticket.contact = nil
+        defer { if revision == current { loading = false } }
+        do {
+            let latest = try await APIClient.shared.detail(ticket.id)
+            guard current == revision, !Task.isCancelled else { return }
+            ticket = latest; ready = true
+        } catch is CancellationError { }
+        catch { if current == revision { self.error = error.localizedDescription } }
     }
-    private func updated(_ ticket: RepairTicket) { self.ticket = ticket; onChange() }
+    private func updated(_ ticket: RepairTicket) {
+        // Write responses omit viewer permissions. Refresh before enabling new actions.
+        self.ticket = ticket; ready = false; loading = false; revision = UUID(); onChange()
+    }
     private func perform(_ operation: TicketOperation) async {
         guard !busy else { return }
         busy = true; error = nil; defer { busy = false }
         do {
             switch operation {
             case .cancel: try await APIClient.shared.cancel(ticket.id); onChange(); dismiss()
-            case .accept: updated(try await APIClient.shared.action(ticket.id, action: "accept")); await refresh()
+            case .accept: updated(try await APIClient.shared.action(ticket.id, action: "accept"))
             case .drop: updated(try await APIClient.shared.action(ticket.id, action: "accept", method: "DELETE"))
             case .close: updated(try await APIClient.shared.action(ticket.id, action: "close"))
             case .reject: updated(try await APIClient.shared.action(ticket.id, action: "commit", method: "DELETE"))
@@ -198,7 +214,7 @@ struct ReportFormView: View {
     @State private var photoTask: Task<Void, Never>?
     init(ticket: RepairTicket, altering: Bool, onSaved: @escaping (RepairTicket) -> Void) {
         self.ticket = ticket; self.altering = altering; self.onSaved = onSaved
-        _content = State(initialValue: altering ? ticket.logs.last(where: { $0.action == "commit" })?.detail ?? "" : "")
+        _content = State(initialValue: altering ? ticket.logs.last(where: { ["commit", "alterCommit"].contains($0.action) })?.detail ?? "" : "")
         _size = State(initialValue: ["xs", "s", "m", "l", "xl"].contains(ticket.size) ? ticket.size : "m")
     }
     var body: some View {
@@ -212,7 +228,7 @@ struct ReportFormView: View {
                         }
                     }
                 }
-                if !altering {
+                if !altering && ticket.availableActions.contains("managePhotos") {
                     Section {
                         PhotosPicker(selection: $selections, maxSelectionCount: max(0, 6 - ticket.photos.count), matching: .images) {
                             Label("选择现场照片（\(photos.count) 张）", systemImage: "photo.badge.plus")
@@ -239,7 +255,7 @@ struct ReportFormView: View {
             }.readableContent(maxWidth: 720).disabled(busy).navigationTitle(altering ? "修改维修报告" : "提交维修报告").navigationBarTitleDisplayMode(.inline)
                 .modifier(DraftProtection(fields: draftFields, submitted: $submitted,
                     account: AuthStore.shared.user?.sub ?? "", key: draftKey, busy: busy || loadingPhotos,
-                    hasAttachments: !altering, hasUnsavedAttachments: !photos.isEmpty && !uploadedPhotos))
+                    hasAttachments: !altering && ticket.availableActions.contains("managePhotos"), hasUnsavedAttachments: !photos.isEmpty && !uploadedPhotos))
                 .onChange(of: selections) { _, values in
                     photoTask?.cancel()
                     photoTask = Task { await loadPhotos(values) }

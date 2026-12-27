@@ -23,7 +23,9 @@
 - **寝室文明查询**：同一次检查中并列展示宿舍、个人和总分，详情按学校页面分为三个区域，保留各自备注和扣分说明；按学年和学期筛选，搜索检查日期、寝室及分数，iPad 自适应双列。
 - **个人中心**：Logto 登录/注册、钥匙串存储、自动刷新凭证、退出登录、基于真实角色切换界面视角、外观设置持久化。
 
-资讯直连 `https://nbtca.space/rss.xml` 及文章页，日历直连 `https://ical.nbtca.space/events.ics`，状态直连 `https://status.nbtca.space/api/status`；维修业务直连 `https://api.nbtca.space/v2`。公开数据请求不携带登录 Cookie 或维修凭证。未登录不请求公开工单队列，不提供模拟管理员账号。
+资讯直连 `https://nbtca.space/rss.xml` 及文章页，日历直连 `https://ical.nbtca.space/events.ics`，状态直连 `https://status.nbtca.space/api/status`；维修业务直连 `https://api.nbtca.space/v3`。资讯、日历和状态请求不携带登录 Cookie 或维修凭证。未登录不请求公开工单队列，不提供模拟管理员账号。
+
+维修队列和工单摘要使用登录凭证。详情页以 `GET /events/{eventId}` 返回的 `isOwner`、`isAssignee` 和 `availableActions` 为准。隐藏经办人信息不影响本人接单后的操作。仅在允许 `viewDetail` 时读取私有记录和照片，有 `viewContact` 权限的报修人或经办人通过 `/events/{eventId}/contact` 获取首选联系方式。编辑时未填写的其他号码保持不变。写操作完成后重新获取摘要以更新权限。
 
 ## 运行
 

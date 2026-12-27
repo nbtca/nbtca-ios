@@ -3,7 +3,7 @@ import Foundation
 @MainActor
 final class APIClient {
     static let shared = APIClient()
-    static let saturday = "https://api.nbtca.space/v2"
+    static let saturday = "https://api.nbtca.space/v3"
     private let transport: URLSession
     private let baseURLOverride: String?
     private let tokenProvider: (() async throws -> String)?
@@ -60,17 +60,29 @@ final class APIClient {
         guard auth.isLoggedIn else { return [] }
         guard !queue || auth.isStaff else { throw APIError(message: "无权访问维修队列", status: 403) }
         let path = queue ? "/events" : auth.isStaff ? "/member/events" : "/client/events"
-        let data = try await request(path, saturday: true, authorized: !queue, query: [URLQueryItem(name: "limit", value: "50"), URLQueryItem(name: "offset", value: "\(offset)"), URLQueryItem(name: "order", value: "DESC")])
+        let data = try await request(path, saturday: true, authorized: true, query: [URLQueryItem(name: "limit", value: "50"), URLQueryItem(name: "offset", value: "\(offset)"), URLQueryItem(name: "order", value: "DESC")])
         guard let array = data as? [JSONObject] else { throw APIError(message: "工单列表数据无效") }
         return array.map { RepairTicket($0) }
     }
     func detail(_ id: String) async throws -> RepairTicket {
+        let key = Self.segment(id)
+        let summary = RepairTicket(try await object("/events/" + key, saturday: true, authorized: true))
+        guard summary.availableActions.contains("viewDetail") else { return summary }
         let prefix = auth.isStaff ? "/member/events/" : "/client/events/"
-        do { return RepairTicket(try await object(prefix + Self.segment(id), saturday: true, authorized: true)) }
-        catch let error as APIError where error.status == 403 || error.status == 404 {
-            guard auth.isStaff else { throw error }
-            return RepairTicket(try await object("/events/" + Self.segment(id), saturday: true))
+        let detail = try await object(prefix + key, saturday: true, authorized: true)
+        var ticket = RepairTicket(detail, summary: summary)
+        guard ticket.id == summary.id, ticket.status == summary.status else {
+            throw APIError(message: "工单已更新，请重新加载")
         }
+        if ticket.canViewContact {
+            do {
+                let contact = try await object("/events/" + key + "/contact", saturday: true, authorized: true)
+                ticket.contact = RepairContact(contact)
+                ticket.contactUnavailable = ticket.contact == nil
+            } catch is CancellationError { throw CancellationError() }
+            catch { ticket.contactUnavailable = true }
+        }
+        return ticket
     }
     func create(_ body: JSONObject) async throws -> RepairTicket {
         RepairTicket(try await object("/client/event", method: "POST", body: body, saturday: true, authorized: true))
