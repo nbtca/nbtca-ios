@@ -4,16 +4,95 @@ import XCTest
 @MainActor
 final class nbtcaTests: XCTestCase {
     func testSaturdayTicketDecodesNumericIDsNestedMembersAndMixedPhotos() {
-        let ticket = RepairTicket(["eventId": 42, "model": "ThinkPad", "problem": "无法开机\n接通电源无反应", "status": "ACCEPTED", "clientId": "student", "member": ["memberId": 9, "alias": "技术员"], "photos": ["https://example.com/a.jpg", ["url": "https://example.com/b.jpg"]], "logs": [["action": "accept", "gmtCreate": "2026-10-18T09:00:00+08:00"]]])
+        let ticket = RepairTicket(["eventId": 42, "model": "ThinkPad", "problem": "无法开机\n接通电源无反应", "status": "ACCEPTED", "assignee": ["userId": "u9", "alias": "技术员"], "photos": ["https://example.com/a.jpg", ["url": "https://example.com/b.jpg"]], "logs": [["action": "accept", "gmtCreate": "2026-10-18T09:00:00+08:00"]]])
         XCTAssertEqual(ticket.id, "42"); XCTAssertEqual(ticket.title, "无法开机")
-        XCTAssertEqual(ticket.memberID, "9"); XCTAssertEqual(ticket.memberName, "技术员")
+        XCTAssertEqual(ticket.memberName, "技术员")
         XCTAssertEqual(ticket.photos.count, 2); XCTAssertTrue(ticket.isAccepted)
         XCTAssertEqual(ticket.logs.first?.title, "维修部已接单")
     }
     func testPublicTicketDoesNotInventContactsDatesOrMembers() {
-        let ticket = RepairTicket(["id": "public", "phone": NSNull(), "status": "open"])
-        XCTAssertEqual(ticket.phone, ""); XCTAssertEqual(ticket.qq, ""); XCTAssertEqual(ticket.memberID, "")
+        let ticket = RepairTicket(["id": "public", "phone": "legacy", "qq": "12345", "status": "open"])
+        XCTAssertNil(ticket.contact); XCTAssertTrue(ticket.memberName.isEmpty)
         XCTAssertNil(ticket.created); XCTAssertTrue(ticket.isOpen)
+    }
+    func testViewerActionsRespectRoleAndServerFlags() {
+        let ticket = RepairTicket(["isAssignee": true, "isOwner": true,
+                                   "availableActions": ["alterCommit", "close", "reject", "viewDetail"]])
+        XCTAssertEqual(ticket.permittedActions(role: "member"), ["alterCommit"])
+        XCTAssertEqual(ticket.permittedActions(role: "admin"), ["alterCommit", "close", "reject"])
+        XCTAssertTrue(ticket.permittedActions(role: "client").isEmpty)
+        XCTAssertTrue(RepairTicket(["status": "open"]).permittedActions(role: "member").isEmpty)
+    }
+    func testHiddenAssigneeCanWorkAndReadPreferredContact() async throws {
+        let client = client { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-access-token")
+            switch request.url?.path {
+            case "/v3/events/1":
+                return (200, ["eventId": 1, "status": "accepted", "isAssignee": true, "assignee": NSNull(),
+                              "availableActions": ["viewDetail", "viewContact", "managePhotos", "drop", "commit"]])
+            case "/v3/client/events/1", "/v3/member/events/1":
+                return (200, ["eventId": 1, "status": "accepted", "logs": [["logId": 2, "description": "维修记录"]]])
+            case "/v3/events/1/contact":
+                return (200, ["channel": "qq", "value": "012345"])
+            default: XCTFail("Unexpected route"); return (404, nil)
+            }
+        }
+        let ticket = try await client.detail("1")
+        XCTAssertTrue(ticket.memberName.isEmpty)
+        XCTAssertEqual(ticket.permittedActions(role: "member"), ["drop", "commit"])
+        XCTAssertTrue(ticket.availableActions.contains("managePhotos"))
+        XCTAssertEqual(ticket.contact?.channel, .qq)
+        XCTAssertEqual(ticket.contact?.value, "012345")
+        XCTAssertEqual(ticket.logs.first?.detail, "维修记录")
+        XCTAssertEqual(ticket.logs.first?.id, "2")
+    }
+    func testQueueDoesNotProbePrivateDetailWithoutPermission() async throws {
+        let client = client { request in
+            XCTAssertEqual(request.url?.path, "/v3/events/2")
+            return (200, ["eventId": 2, "availableActions": ["accept"]])
+        }
+        let ticket = try await client.detail("2")
+        XCTAssertEqual(ticket.permittedActions(role: "member"), ["accept"])
+        XCTAssertNil(ticket.contact)
+    }
+    func testReviewerCanReadHistoryWithoutContact() async throws {
+        let client = client { request in
+            switch request.url?.path {
+            case "/v3/events/3":
+                return (200, ["eventId": 3, "status": "committed", "availableActions": ["viewDetail", "reject", "close"]])
+            case "/v3/client/events/3", "/v3/member/events/3":
+                return (200, ["eventId": 3, "status": "committed", "phone": "legacy", "photos": ["photo"]])
+            default: XCTFail("No reviewer contact request"); return (403, nil)
+            }
+        }
+        let ticket = try await client.detail("3")
+        XCTAssertEqual(ticket.photos, ["photo"])
+        XCTAssertNil(ticket.contact)
+        XCTAssertEqual(ticket.permittedActions(role: "admin"), ["reject", "close"])
+    }
+    func testContactFailureLeavesOwnerDetailAndCancellationAvailable() async throws {
+        let client = client { request in
+            switch request.url?.path {
+            case "/v3/events/4":
+                return (200, ["eventId": 4, "isOwner": true, "availableActions": ["viewContact", "viewDetail", "cancel", "update"]])
+            case "/v3/events/4/contact": return (404, nil)
+            default: return (200, ["eventId": 4, "model": "Laptop"])
+            }
+        }
+        let ticket = try await client.detail("4")
+        XCTAssertTrue(ticket.isOwner)
+        XCTAssertTrue(ticket.contactUnavailable)
+        XCTAssertEqual(ticket.model, "Laptop")
+        XCTAssertEqual(ticket.permittedActions(role: "client"), ["cancel"])
+    }
+    func testQQOnlyEditPreservesPreferredChannelAndDoesNotRequireHiddenPhone() throws {
+        let fields = try XCTUnwrap(RepairContact.fields(phone: "", qq: " 012345 ", preference: .qq))
+        XCTAssertEqual(fields.string("phone"), "")
+        XCTAssertTrue(fields.keys.contains("phone"))
+        XCTAssertEqual(fields.string("qq"), "012345")
+        XCTAssertEqual(fields.string("contactPreference"), "qq")
+        XCTAssertNil(RepairContact.fields(phone: "123", qq: "  ", preference: .qq))
+        XCTAssertNil(RepairContact.fields(phone: "", qq: "123", preference: .phone))
     }
     func testLegacyStatusAliases() {
         XCTAssertTrue(RepairTicket(["status": "repairing"]).isAccepted)
@@ -21,8 +100,8 @@ final class nbtcaTests: XCTestCase {
         XCTAssertEqual(RepairTicket.statusName("canceled"), "已取消")
     }
     func testVerifiedProfileMergesSaturdayRole() throws {
-        let user = try UserProfile(info: ["sub": "u1", "roles": ["other"]], member: ["memberId": "m1", "role": "admin", "alias": "Alice"])
-        XCTAssertTrue(user.isAdmin); XCTAssertTrue(user.isStaff); XCTAssertEqual(user.memberID, "m1")
+        let user = try UserProfile(info: ["sub": "u1", "roles": ["other"]], member: ["userId": "m1", "role": "admin", "alias": "Alice"])
+        XCTAssertTrue(user.isAdmin); XCTAssertTrue(user.isStaff); XCTAssertEqual(user.userID, "m1")
         XCTAssertEqual(user.name, "Alice")
     }
     func testRoleMatchingDoesNotGrantPermissionsForPartialNames() throws {
@@ -67,7 +146,7 @@ final class nbtcaTests: XCTestCase {
     }
     func testCreateAndAdminActionsUseSaturday() async throws {
         let client = client { request in
-            XCTAssertEqual(request.url?.absoluteString, "https://api.nbtca.space/v2/client/event")
+            XCTAssertEqual(request.url?.absoluteString, "https://api.nbtca.space/v3/client/event")
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-access-token")
             return (201, ["eventId": 123, "status": "open"])
@@ -75,7 +154,7 @@ final class nbtcaTests: XCTestCase {
         let ticket = try await client.create(["problem": "不开机", "model": "PC", "phone": "123", "qq": "", "contactPreference": "phone"])
         XCTAssertEqual(ticket.id, "123")
         MockURLProtocol.setHandler { request in
-            XCTAssertEqual(request.url?.path, "/v2/events/123/commit"); XCTAssertEqual(request.httpMethod, "DELETE")
+            XCTAssertEqual(request.url?.path, "/v3/events/123/commit"); XCTAssertEqual(request.httpMethod, "DELETE")
             return (200, ["eventId": 123, "status": "accepted"])
         }
         let rejected = try await client.action("123", action: "commit", method: "DELETE")
@@ -83,27 +162,27 @@ final class nbtcaTests: XCTestCase {
     }
     func testReportAmendmentAndAcceptUseMemberRoutes() async throws {
         let client = client { request in
-            XCTAssertEqual(request.url?.path, "/v2/member/events/123/commit"); XCTAssertEqual(request.httpMethod, "PATCH")
+            XCTAssertEqual(request.url?.path, "/v3/member/events/123/commit"); XCTAssertEqual(request.httpMethod, "PATCH")
             return (200, ["eventId": 123, "status": "committed"])
         }
         let report = try await client.action("123", action: "commit", method: "PATCH", body: ["content": "处理完成"])
         XCTAssertTrue(report.isCommitted)
         MockURLProtocol.setHandler { request in
-            XCTAssertEqual(request.url?.path, "/v2/member/events/123/accept"); XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/v3/member/events/123/accept"); XCTAssertEqual(request.httpMethod, "POST")
             return (200, ["eventId": 123, "status": "accepted"])
         }
         _ = try await client.action("123", action: "accept")
     }
     func testCancelSupportsEmpty204Response() async throws {
         let client = client { request in
-            XCTAssertEqual(request.url?.path, "/v2/client/events/123"); XCTAssertEqual(request.httpMethod, "DELETE")
+            XCTAssertEqual(request.url?.path, "/v3/client/events/123"); XCTAssertEqual(request.httpMethod, "DELETE")
             return (204, nil)
         }
         try await client.cancel("123")
     }
     func testPhotoUploadUsesMultipartAndSaturdayAuthorization() async throws {
         let client = client { request in
-            XCTAssertEqual(request.url?.path, "/v2/member/events/123/photos")
+            XCTAssertEqual(request.url?.path, "/v3/member/events/123/photos")
             XCTAssertTrue(request.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("multipart/form-data; boundary=NBTCA-") == true)
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-access-token")
             return (200, ["eventId": 123, "photos": ["https://example.com/photo.jpg"]])
